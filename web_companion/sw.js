@@ -1,7 +1,7 @@
 const CACHE_PREFIX = "dokureader-companion-";
-const CACHE = "dokureader-companion-v9";
+const CACHE = "dokureader-companion-v10";
 // Wächter (tests/pwa_mobile_smoke.test.mjs): Hash über alle ASSETS inkl. Manifest und Icons; bei jeder Änderung daran CACHE erhöhen und Hash erneuern.
-const ASSET_HASH = "bfe19e577cef";
+const ASSET_HASH = "51179a051e07";
 const ASSETS = [
   "./",
   "./index.html",

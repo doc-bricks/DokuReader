@@ -13,6 +13,54 @@ export const STORAGE_KEYS = Object.freeze({
 
 export const MAX_PERSISTED_BYTES = 4 * 1024 * 1024; // 4 MiB scoped localStorage ceiling (INV-ISOLATION-05)
 
+function normalizeSegments(segments, allowPopAboveRoot = false) {
+  const stack = [];
+  for (const seg of segments) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (allowPopAboveRoot) {
+        stack.push("..");
+      }
+      continue;
+    }
+    stack.push(seg);
+  }
+  return stack;
+}
+
+/**
+ * Erzeugt einen plattformkonsistenten Schlüssel für Dokumentpfade innerhalb eines Themas,
+ * damit '/' vs. '\\', '..'-Segmente und Windows-Laufwerks-Schreibweisen nicht duplizieren.
+ */
+export function canonicalDocKey(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath) return "rel:";
+  // Windows drive path (e.g. C:/Docs/a.pdf or c:\docs\a.pdf)
+  if (/^[a-zA-Z]:[\\/]/.test(rawPath)) {
+    const unified = rawPath.replace(/\\/g, "/").toLowerCase();
+    const drive = unified.slice(0, 2);
+    const rest = normalizeSegments(unified.slice(3).split("/"), false);
+    return `win:${drive}/${rest.join("/")}`;
+  }
+  // Windows UNC path (\\server\share\... or //server/share/...)
+  const uncMatch = rawPath.match(/^(?:\\\\|\/\/)([^/\\]+)[\\/]([^/\\]+)(?:[\\/]([\s\S]*))?$/);
+  if (uncMatch) {
+    const host = uncMatch[1].toLowerCase();
+    const share = uncMatch[2].toLowerCase();
+    const rest = uncMatch[3]
+      ? normalizeSegments(uncMatch[3].replace(/\\/g, "/").toLowerCase().split("/"), false)
+      : [];
+    return `win://${host}/${share}${rest.length ? "/" + rest.join("/") : ""}`;
+  }
+  // POSIX absolute path
+  if (rawPath.startsWith("/")) {
+    const rest = normalizeSegments(rawPath.slice(1).split("/"), false);
+    return `posix:/${rest.join("/")}`;
+  }
+  return `rel:${rawPath}`;
+}
+
 export function parseLibrary(json) {
   if (!json || typeof json !== "object" || Array.isArray(json)) {
     throw new Error("Ungültiges Bibliotheksformat");
@@ -20,22 +68,76 @@ export function parseLibrary(json) {
   if (json.schema_version !== SCHEMA) {
     throw new Error(`Unbekanntes Schema: ${json.schema_version}`);
   }
+  if (json.topics !== undefined && !Array.isArray(json.topics)) {
+    throw new Error("Ungültiges Bibliotheksformat: 'topics' muss ein Array sein");
+  }
+  if (
+    json.current_topic !== undefined &&
+    json.current_topic !== null &&
+    typeof json.current_topic !== "string"
+  ) {
+    throw new Error("Ungültiges Bibliotheksformat: 'current_topic' muss String oder null sein");
+  }
+
+  const topicBuckets = new Map();
+  for (const t of json.topics || []) {
+    if (!t || typeof t !== "object" || Array.isArray(t) || typeof t.name !== "string" || !t.name) {
+      throw new Error("Ungültiges Bibliotheksformat: Themeneintrag benötigt 'name'");
+    }
+    if (t.documents !== undefined && !Array.isArray(t.documents)) {
+      throw new Error("Ungültiges Bibliotheksformat: 'documents' muss ein Array sein");
+    }
+    let bucket = topicBuckets.get(t.name);
+    if (!bucket) {
+      bucket = { name: t.name, documents: [], byKey: new Map() };
+      topicBuckets.set(t.name, bucket);
+    }
+    for (const d of t.documents || []) {
+      if (!d || typeof d !== "object" || Array.isArray(d) || typeof d.path !== "string" || !d.path) {
+        throw new Error("Ungültiges Bibliotheksformat: Dokumenteintrag benötigt 'path'");
+      }
+      if (d.read !== undefined && typeof d.read !== "boolean") {
+        throw new Error("Ungültiges Bibliotheksformat: 'read' muss ein Boolean sein");
+      }
+      if (d.missing !== undefined && typeof d.missing !== "boolean") {
+        throw new Error("Ungültiges Bibliotheksformat: 'missing' muss ein Boolean sein");
+      }
+      const key = canonicalDocKey(d.path);
+      const existing = bucket.byKey.get(key);
+      if (!existing) {
+        const entry = {
+          path: d.path,
+          filename: d.filename || "",
+          extension: d.extension || "",
+          read: Boolean(d.read),
+          sizeBytes: d.size_bytes ?? null,
+          mtime: d.mtime || null,
+          missing: Boolean(d.missing)
+        };
+        bucket.byKey.set(key, entry);
+        bucket.documents.push(entry);
+      } else if (d.read === true) {
+        existing.read = true;
+      }
+    }
+  }
+
+  const topics = [...topicBuckets.values()].map(b => ({
+    name: b.name,
+    documents: b.documents
+  }));
+
   return {
     exportedAt: json.exported_at || "",
     currentTopic: json.current_topic || null,
-    topics: (json.topics || []).map(t => ({
-      name: t.name || "",
-      documents: (t.documents || []).map(d => ({
-        path: d.path || "",
-        filename: d.filename || "",
-        extension: d.extension || "",
-        read: Boolean(d.read),
-        sizeBytes: d.size_bytes ?? null,
-        mtime: d.mtime || null,
-        missing: Boolean(d.missing)
-      }))
-    })),
-    totals: json.totals || {}
+    topics,
+    totals: {
+      topic_count: topics.length,
+      document_count: topics.reduce((n, t) => n + t.documents.length, 0),
+      missing_documents: topics.reduce(
+        (n, t) => n + t.documents.filter(d => d.missing).length, 0
+      )
+    }
   };
 }
 
@@ -53,20 +155,25 @@ export function filterDocuments(library, { topic = null, query = "", showMissing
 /**
  * Setzt den Gelesen-Status eines Dokuments anhand seines Pfads.
  * Wie am Desktop gilt der Status je Thema: mit topicName nur in diesem Thema
- * (dieselbe Datei kann in mehreren Themen liegen).
- * Gibt true zurück, wenn das Dokument gefunden und geändert wurde.
+ * (dieselbe Datei kann in mehreren Themen liegen); ohne topicName in allen passenden Themen.
+ * Gibt true zurück, wenn mindestens ein Dokument gefunden wurde.
  */
 export function setRead(library, docPath, value, topicName = null) {
+  if (!library || !Array.isArray(library.topics) || typeof docPath !== "string" || !docPath) {
+    return false;
+  }
+  const targetKey = canonicalDocKey(docPath);
+  let matched = false;
   for (const topic of library.topics) {
     if (topicName !== null && topic.name !== topicName) continue;
     for (const doc of topic.documents) {
-      if (doc.path === docPath) {
+      if (doc.path === docPath || canonicalDocKey(doc.path) === targetKey) {
         doc.read = Boolean(value);
-        return true;
+        matched = true;
       }
     }
   }
-  return false;
+  return matched;
 }
 
 /**

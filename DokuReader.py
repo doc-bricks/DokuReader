@@ -45,6 +45,9 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--libreoffic
     raise SystemExit(helper_status)
 
 import os
+import re
+import ntpath
+import posixpath
 import json
 import shutil
 import subprocess
@@ -351,7 +354,7 @@ def build_library_export_payload(topics: dict[str, list[dict]], current_topic: s
 
     for topic_name in sorted(topics.keys(), key=str.lower):
         records: list[dict] = []
-        docs = topics.get(topic_name, [])
+        docs = _dedupe_topic_docs(topics.get(topic_name, []))
         sorted_docs = sorted(
             docs,
             key=lambda d: (
@@ -419,11 +422,25 @@ def write_library_export(path: str | os.PathLike[str], payload: dict) -> None:
                 pass
 
 
+_WIN_UNC_PATH_RE = re.compile(r"^(?:\\\\|//)[^/\\]+[\\/][^/\\]+(?:[\\/]|$)")
+
+
+def _is_windows_explicit_path(path: str) -> bool:
+    """Erkennt vollqualifizierte Windows-Laufwerks- oder UNC-Pfade plattformunabhängig."""
+    if (
+        len(path) >= 3
+        and path[0].isascii()
+        and path[0].isalpha()
+        and path[1] == ":"
+        and path[2] in ("/", "\\")
+    ):
+        return True
+    return bool(_WIN_UNC_PATH_RE.match(path))
+
+
 def _is_explicit_absolute_path(path: str) -> bool:
     """Erkennt echte vollqualifizierte Pfade plattformübergreifend ohne Laufwerks-CWD-Auflösung."""
-    if len(path) >= 3 and path[0].isalpha() and path[1] == ":" and path[2] in ("/", "\\"):
-        return True
-    if path.startswith(("\\\\", "//")):
+    if _is_windows_explicit_path(path):
         return True
     if os.name == "nt":
         # Unter Windows ist '/foo.pdf' laufwerksrelativ zum CWD und kein vollqualifizierter Pfad.
@@ -431,16 +448,55 @@ def _is_explicit_absolute_path(path: str) -> bool:
     return os.path.isabs(path)
 
 
+def _canonical_topic_doc_key(path: str) -> str:
+    """Erzeugt einen kollisionsfreien, plattformkonsistenten Schlüssel für Dokumentpfade je Thema."""
+    if _is_windows_explicit_path(path):
+        return "win:" + ntpath.normpath(path).lower()
+    if os.name != "nt" and path.startswith("/"):
+        return "posix:" + posixpath.normpath(path)
+    return "rel:" + path
+
+
+def _dedupe_topic_docs(docs: list[dict]) -> list[dict]:
+    """Dedupliziert Dokumenteinträge innerhalb eines Themas ohne Verlust gesetzter read-Flags."""
+    deduped: list[dict] = []
+    by_key: dict[str, dict] = {}
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        path = doc.get("path")
+        if not isinstance(path, str) or not path:
+            continue
+        key = _canonical_topic_doc_key(path)
+        read_flag = bool(doc.get("read", False))
+        existing = by_key.get(key)
+        if existing is None:
+            copied = {**doc, "read": read_flag}
+            by_key[key] = copied
+            deduped.append(copied)
+        else:
+            if read_flag:
+                existing["read"] = True
+            for extra_key, extra_val in doc.items():
+                if extra_key not in existing:
+                    existing[extra_key] = extra_val
+    return deduped
+
+
 def _paths_match_in_topic(existing_path: str, incoming_path: str) -> bool:
     """Vergleicht Dokumentpfade innerhalb desselben Themas exakt oder über kanonische Aliasse."""
     if existing_path == incoming_path:
         return True
+    if _canonical_topic_doc_key(existing_path) == _canonical_topic_doc_key(incoming_path):
+        return True
+    existing_is_win = _is_windows_explicit_path(existing_path)
+    incoming_is_win = _is_windows_explicit_path(incoming_path)
+    if existing_is_win != incoming_is_win:
+        return False
+    if existing_is_win and os.name != "nt":
+        return False
     if not (_is_explicit_absolute_path(existing_path) and _is_explicit_absolute_path(incoming_path)):
         return False
-    norm_existing = os.path.normcase(os.path.normpath(existing_path))
-    norm_incoming = os.path.normcase(os.path.normpath(incoming_path))
-    if norm_existing == norm_incoming:
-        return True
     if os.path.isabs(existing_path) and os.path.isabs(incoming_path):
         try:
             if os.path.normcase(os.path.realpath(existing_path)) == os.path.normcase(
@@ -518,28 +574,46 @@ def reconcile_library_export_payload(
 ) -> dict[str, int]:
     """Gleicht den `read`-Status vorhandener Bibliothekseinträge gegen einen v1-Export ab."""
     records = validate_library_export_payload(payload)
-    matched = 0
-    updated = 0
-    unchanged = 0
-    unmatched = 0
+    matched_groups: dict[tuple[str, tuple[int, ...]], list[bool]] = {}
+    unmatched_keys: set[tuple[str, str]] = set()
 
     for topic_name, incoming_path, incoming_read in records:
         local_docs = topics.get(topic_name)
         if not local_docs:
-            unmatched += 1
+            unmatched_keys.add((topic_name, _canonical_topic_doc_key(incoming_path)))
             continue
-        target_docs = [
-            doc for doc in local_docs if _paths_match_in_topic(str(doc.get("path", "")), incoming_path)
-        ]
-        if not target_docs:
-            unmatched += 1
+        target_indices = tuple(
+            idx
+            for idx, doc in enumerate(local_docs)
+            if _paths_match_in_topic(str(doc.get("path", "")), incoming_path)
+        )
+        if not target_indices:
+            unmatched_keys.add((topic_name, _canonical_topic_doc_key(incoming_path)))
             continue
-        matched += 1
+        group_key = (topic_name, target_indices)
+        matched_groups.setdefault(group_key, []).append(incoming_read)
+
+    matched = 0
+    updated = 0
+    unchanged = 0
+    for (topic_name, target_indices), incoming_reads in matched_groups.items():
+        local_docs = topics[topic_name]
+        before_reads = [bool(local_docs[idx].get("read", False)) for idx in target_indices]
+        if len(set(incoming_reads)) == 1:
+            effective_read = incoming_reads[0]
+        elif all(before_reads):
+            effective_read = False
+        elif not any(before_reads):
+            effective_read = True
+        else:
+            effective_read = incoming_reads[-1]
+
         changed_any = False
-        for doc in target_docs:
-            if bool(doc.get("read", False)) != incoming_read:
-                doc["read"] = incoming_read
+        for idx, was_read in zip(target_indices, before_reads):
+            local_docs[idx]["read"] = effective_read
+            if was_read != effective_read:
                 changed_any = True
+        matched += 1
         if changed_any:
             updated += 1
         else:
@@ -549,7 +623,7 @@ def reconcile_library_export_payload(
         "matched": matched,
         "updated": updated,
         "unchanged": unchanged,
-        "unmatched": unmatched,
+        "unmatched": len(unmatched_keys),
     }
 
 
@@ -620,7 +694,7 @@ class State:
                         if not isinstance(path, str) or not path or not isinstance(read, bool):
                             raise ValueError("Invalid path or read status")
                         loaded_docs.append({**doc, "read": read})
-                    loaded_topics[topic] = loaded_docs
+                    loaded_topics[topic] = _dedupe_topic_docs(loaded_docs)
                 ct = data.get("current_topic")
                 self.topics = loaded_topics
                 self.current_topic = ct if isinstance(ct, str) and ct in loaded_topics else None
@@ -708,12 +782,19 @@ class State:
         with self._lock:
             if topic not in self.topics:
                 self.topics[topic] = []
-            known = {d["path"] for d in self.topics[topic]}
+            known_keys = {
+                _canonical_topic_doc_key(d["path"])
+                for d in self.topics[topic]
+                if isinstance(d.get("path"), str) and d["path"]
+            }
             added = 0
             for p in paths:
-                if os.path.isfile(p) and Path(p).suffix.lower() in SUPPORTED_EXTS and p not in known:
+                if not isinstance(p, str) or not p:
+                    continue
+                key = _canonical_topic_doc_key(p)
+                if key not in known_keys and os.path.isfile(p) and Path(p).suffix.lower() in SUPPORTED_EXTS:
                     self.topics[topic].append({"path": p, "read": False})
-                    known.add(p)
+                    known_keys.add(key)
                     added += 1
             return added
 
@@ -725,8 +806,12 @@ class State:
             topic: Name des Themas
             path: Pfad des zu entfernenden Dokuments
         """
+        target_key = _canonical_topic_doc_key(path)
         with self._lock:
-            self.topics[topic] = [d for d in self.topics.get(topic, []) if d["path"] != path]
+            self.topics[topic] = [
+                d for d in self.topics.get(topic, [])
+                if _canonical_topic_doc_key(str(d.get("path", ""))) != target_key
+            ]
 
     def set_read(self, topic: str, path: str, is_read: bool):
         """
@@ -737,9 +822,10 @@ class State:
             path: Pfad des Dokuments
             is_read: True = gelesen, False = ungelesen
         """
+        target_key = _canonical_topic_doc_key(path)
         with self._lock:
             for d in self.topics.get(topic, []):
-                if d["path"] == path:
+                if _canonical_topic_doc_key(str(d.get("path", ""))) == target_key:
                     d["read"] = is_read
 
     def all_document_paths(self) -> list[str]:
@@ -751,7 +837,7 @@ class State:
         """Fixiert Dokumentdaten und geschützte Originalpfade für einen Export."""
         with self._lock:
             return (
-                [dict(doc) for doc in self.topics.get(topic, [])],
+                _dedupe_topic_docs(self.topics.get(topic, [])),
                 [doc["path"] for docs in self.topics.values() for doc in docs],
             )
 
@@ -1484,7 +1570,7 @@ class App(tk.Tk if not TKDND_AVAILABLE else tkdnd.Tk):
         topic = self.state_model.current_topic
         if not topic:
             return []
-        docs = self.state_model.list_docs(topic)
+        docs = _dedupe_topic_docs(self.state_model.list_docs(topic))
         filter_mode = self.filter_var.get()
         if filter_mode == "gelesene":
             return [d for d in docs if d.get("read")]
@@ -1654,7 +1740,7 @@ class App(tk.Tk if not TKDND_AVAILABLE else tkdnd.Tk):
             self._update_doc_action_controls()
             self._update_collection_export_controls()
             return
-        all_docs = self.state_model.list_docs(topic)
+        all_docs = _dedupe_topic_docs(self.state_model.list_docs(topic))
         docs = list(all_docs)
         # Suchfilter anwenden (case-insensitiv, nach Dateiname)
         search = getattr(self, "_search_var", None)
@@ -1691,6 +1777,8 @@ class App(tk.Tk if not TKDND_AVAILABLE else tkdnd.Tk):
             if d.get("read"):
                 tags = ("read",)
                 name = "✓ " + name
+            if self.doc_tree.exists(path):
+                continue
             self.doc_tree.insert("", "end", iid=path, text=name,
                                  values=(ext[1:].upper(), size), tags=tags)
         if not all_docs:
@@ -2051,6 +2139,7 @@ class App(tk.Tk if not TKDND_AVAILABLE else tkdnd.Tk):
             self._set_busy(True)
             if docs is None:
                 docs = self.state_model.list_docs(topic)
+            docs = _dedupe_topic_docs(docs)
             if filter_mode == "gelesene":
                 docs = [d for d in docs if d.get("read")]
             elif filter_mode == "ungelesene":
