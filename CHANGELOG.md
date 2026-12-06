@@ -66,6 +66,10 @@ Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
   - Versionsnummer `1.0.1-dev` (`1.0.1.dev0` / Store: `1.0.1.0`) gemäß T-20260920-167562623 strikt unverändert beibehalten.
 
 ### Behoben / Fixed
+- Themenbezogene Pfadalias- und Duplikat-Bereinigung über den gesamten Desktop-↔-Companion-Roundtrip:
+  `State.load()`, `State.add_docs()`, `State.set_read()`, `State.remove_doc()` und `App._reload_docs()` deduplizieren identische sowie Slash-/Backslash-/`.`/`..`-äquivalente Pfade innerhalb desselben Themas plattformübergreifend (auch unter Linux-/macOS-CI für Windows-Laufwerkspfade), bewahren `read=True` und verhindern `tkinter.TclError`-Abstürze (`Item ... already exists`) im `Treeview`. `reconcile_library_export_payload()` führt doppelte Themen-/Pfad-Einträge beim Reimport verlustfrei zusammen, ohne umgeschaltete Lesestatus zurückzusetzen oder Zähler doppelt zu erhöhen; `web_companion/library.js` (`parseLibrary`, `setRead`) koalesziert Themen-/Pfad-Aliasse, weist fehlerhafte `topics`/`documents`-Strukturen sowie Nicht-Bool-Strings (`"false"`) ab und aktualisiert den Service-Worker-Cache (`dokureader-companion-v10`).
+- Cross-platform per-topic path alias and duplicate deduplication across Desktop and Web/PWA Companion:
+  `State.load()`, `State.add_docs()`, `State.set_read()`, `State.remove_doc()` and `App._reload_docs()` normalize and coalesce duplicate/alias paths per topic without losing `read=True` or crashing `ttk.Treeview` (`Item ... already exists`). `reconcile_library_export_payload()` coalesces duplicate alias records on re-import without clobbering toggled read states or double-counting totals, and `web_companion/library.js` (`parseLibrary`, `setRead`) enforces strict array/boolean schema guards, coalesces alias entries, and bumps the offline service worker cache (`dokureader-companion-v10`).
 - Sammel-PDF-Exporte starten nur einmal gleichzeitig und halten Thema, Filter
   und Dokumentdaten beim Klick fest. Ergebnisse erreichen die Oberfläche über
   eine Queue; Export-Threads rufen keine Tk-Funktionen mehr auf. Beim Schließen
